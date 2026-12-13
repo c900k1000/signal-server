@@ -115,8 +115,9 @@ async def spy_handler(event):
     print(f"✅ 收到 [{channel} 通道] 原始訊息內容: {event.raw_text}")
 
     result = parse_signal(event.raw_text, default_sym)
-    # 換邊警告目前只在 r50 測試通道生效，正式通道收到先不動作
-    if result and result.get("warning") and channel != "r50":
+    # 換邊警告：r50 測試群 + VIP 黃金群(客戶 2026-12-13 同意)生效，BTC 群先不動作
+    WARNING_GROUPS = (-1003006310733, -1002249680342)
+    if result and result.get("warning") and incoming_id not in WARNING_GROUPS:
         print(f"⏸ 換邊警告在 {channel} 通道不動作")
         return
     if result and result["action"]:
