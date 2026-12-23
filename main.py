@@ -1,7 +1,9 @@
 import os
 import time
 import re
+import hashlib
 import asyncio
+from collections import deque
 import logging
 logging.getLogger("uvicorn.access").disabled = True
 from fastapi import FastAPI, Response, Request
@@ -68,6 +70,44 @@ signal_r50 = {
 handled_messages = set()
 last_signal_text = {}  # 每個群組最後一則開單訊息與時間，用來擋 Telegram 重送造成的重複
 bot_signal_seen = {}   # (群組, 訊息內容) → 時間；只記機器人發的開單訊息
+
+# 🆕 給 Worker 查「這則訊息到群組了沒」用（唯讀，不會產生訊號、不影響開單）
+recent_messages = {}   # 群組 → 最近收到的訊息 (內容雜湊, 時間 ms, 訊息 id)
+history_cache = {}     # 群組 → (查詢時間, 最近訊息)；2 秒內不重查 Telegram
+history_calls = deque()  # 最近查 Telegram 歷史的時間，限制 10 分鐘最多 150 次
+HISTORY_CACHE_SEC = 2
+HISTORY_MAX_CALLS = 150
+HISTORY_WINDOW_SEC = 600
+
+
+def text_hash(text):
+    return hashlib.sha256(" ".join((text or "").split()).encode()).hexdigest()
+
+
+def remember_message(chat_id, event):
+    recent_messages.setdefault(chat_id, deque(maxlen=100)).append(
+        (text_hash(event.raw_text), int(time.time() * 1000), getattr(event, "id", None)))
+
+
+async def load_history(chat_id):
+    """直接向 Telegram 查群組最近的訊息；查不到或查太多次回傳 None"""
+    now_m = time.monotonic()
+    cached = history_cache.get(chat_id)
+    if cached and now_m - cached[0] < HISTORY_CACHE_SEC:
+        return cached[1]
+    while history_calls and now_m - history_calls[0] > HISTORY_WINDOW_SEC:
+        history_calls.popleft()
+    if len(history_calls) >= HISTORY_MAX_CALLS:
+        return None
+    history_calls.append(now_m)
+    try:
+        msgs = await asyncio.wait_for(spy_client.get_messages(chat_id, limit=20), timeout=4)
+        items = [(text_hash(m.raw_text), int(m.date.timestamp() * 1000), m.id) for m in msgs]
+    except Exception as e:
+        print(f"⚠️ 查群組歷史失敗: {type(e).__name__}")
+        return None
+    history_cache[chat_id] = (now_m, items)
+    return items
 
 
 # ================= A: 訊號解析邏輯 =================
@@ -142,6 +182,7 @@ async def spy_handler(event):
     config = GROUP_CONFIG[incoming_id]
     default_sym = config["symbol"]
     channel = config["channel"]
+    remember_message(incoming_id, event)
 
     print(f"✅ 收到 [{channel} 通道] 原始訊息內容: {event.raw_text}")
 
@@ -244,6 +285,24 @@ async def check_signal(request: Request, response: Response):
     if (now - current["id"]) > (timeout * 1000):
         return {"has_signal": False, "data": {"id": current["id"], "action": "", "symbol": "", "tp1": 0, "tp4": 0}}
     return {"has_signal": True, "data": current}
+
+
+# 🆕 Worker 補發前先查：群組裡 since 之後有沒有這則訊息（只收雜湊，不回傳訊息內容）
+@app.get("/seen")
+async def seen(response: Response, chat: int, h: str, since: int):
+    response.headers["Cache-Control"] = "no-store"
+    if chat not in GROUP_CONFIG:
+        return {"ready": False, "found": False, "message_id": None}
+
+    def find(items):
+        return next((i for i in items if i[0] == h and i[1] >= since), None)
+
+    hit = find(recent_messages.get(chat, ()))
+    history = None if hit else await load_history(chat)
+    if not hit and history:
+        hit = find(history)
+    # ready=False 代表「查不到答案」，不是「群組沒有」
+    return {"ready": bool(hit) or history is not None, "found": bool(hit), "message_id": hit[2] if hit else None}
 
 
 # 🆕 健康檢查 endpoint - 看 spy 是否還在線
